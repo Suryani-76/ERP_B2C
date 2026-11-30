@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>B2C Customer App — PureDairy</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="/shared/api.js"></script>
+</head>
+<body class="bg-slate-50 text-slate-800 min-h-screen">
+  <header class="bg-sky-700 text-white px-6 py-4 flex justify-between items-center">
+    <div>
+      <h1 class="text-xl font-bold">PureDairy — B2C Customer App</h1>
+      <p class="text-xs text-sky-100" id="userBadge">Not signed in</p>
+    </div>
+    <a href="/" class="text-xs bg-sky-800 px-3 py-1.5 rounded hover:bg-sky-900">← All Portals</a>
+  </header>
+
+  <main class="max-w-6xl mx-auto p-6 space-y-6">
+    <div class="grid md:grid-cols-2 gap-6">
+      <section class="bg-white p-5 rounded-xl border border-slate-200">
+        <h2 class="font-semibold mb-3">1. OTP Login / Register</h2>
+        <div class="flex gap-2 mb-2">
+          <input id="mobile" value="9000000001" class="border rounded px-3 py-1.5 text-sm flex-1" placeholder="Mobile" />
+          <button onclick="requestOtp()" class="bg-sky-600 text-white px-3 py-1.5 rounded text-sm">Send OTP</button>
+        </div>
+        <div class="flex gap-2">
+          <input id="otp" value="1234" class="border rounded px-3 py-1.5 text-sm flex-1" placeholder="OTP" />
+          <button onclick="verifyOtp()" class="bg-emerald-600 text-white px-3 py-1.5 rounded text-sm">Verify & Login</button>
+        </div>
+        <p id="authMsg" class="text-xs text-slate-500 mt-2"></p>
+      </section>
+
+      <section class="bg-white p-5 rounded-xl border border-slate-200">
+        <h2 class="font-semibold mb-3">2. Check PIN Serviceability</h2>
+        <div class="flex gap-2">
+          <input id="pinInput" value="560001" class="border rounded px-3 py-1.5 text-sm flex-1" placeholder="PIN Code" />
+          <button onclick="checkPin()" class="bg-slate-800 text-white px-3 py-1.5 rounded text-sm">Check</button>
+        </div>
+        <p id="pinResult" class="text-xs text-slate-600 mt-2"></p>
+      </section>
+    </div>
+
+    <div class="grid md:grid-cols-3 gap-6">
+      <section class="md:col-span-2 bg-white p-5 rounded-xl border border-slate-200">
+        <div class="flex justify-between items-center mb-3">
+          <h2 class="font-semibold">3. Dairy Catalog</h2>
+          <button onclick="loadCatalog()" class="text-xs text-sky-600 hover:underline">Refresh</button>
+        </div>
+        <div id="catalogList" class="grid sm:grid-cols-2 gap-3 text-sm"></div>
+      </section>
+
+      <section class="bg-white p-5 rounded-xl border border-slate-200 space-y-3">
+        <h2 class="font-semibold">4. Cart & Checkout</h2>
+        <div id="cartItems" class="text-sm text-slate-600 space-y-1">Sign in to view cart.</div>
+        <div class="pt-2 border-t text-sm font-semibold flex justify-between">
+          <span>Subtotal:</span><span id="cartSubtotal">₹0</span>
+        </div>
+        <select id="slotSelect" class="w-full border rounded px-2 py-1.5 text-sm">
+          <option value="06:00-08:00">06:00-08:00</option>
+          <option value="08:00-10:00">08:00-10:00</option>
+          <option value="17:00-19:00">17:00-19:00</option>
+        </select>
+        <select id="payMethod" class="w-full border rounded px-2 py-1.5 text-sm">
+          <option value="online">Online Payment</option>
+          <option value="wallet">Wallet</option>
+          <option value="cod">Cash on Delivery</option>
+        </select>
+        <button onclick="checkout()" class="w-full bg-sky-600 text-white py-2 rounded text-sm font-medium hover:bg-sky-700">Place Order</button>
+        <p id="checkoutMsg" class="text-xs text-emerald-700"></p>
+      </section>
+    </div>
+
+    <div class="grid md:grid-cols-2 gap-6">
+      <section class="bg-white p-5 rounded-xl border border-slate-200">
+        <div class="flex justify-between items-center mb-3">
+          <h2 class="font-semibold">5. My Orders</h2>
+          <button onclick="loadOrders()" class="text-xs text-sky-600 hover:underline">Refresh</button>
+        </div>
+        <div id="ordersList" class="space-y-2 text-xs"></div>
+      </section>
+
+      <section class="bg-white p-5 rounded-xl border border-slate-200">
+        <div class="flex justify-between items-center mb-3">
+          <h2 class="font-semibold">6. Fresh Milk Subscriptions</h2>
+          <button onclick="createDailySub()" class="text-xs bg-sky-100 text-sky-700 px-2.5 py-1 rounded">+ Daily A2 Milk</button>
+        </div>
+        <div id="subsList" class="space-y-2 text-xs"></div>
+      </section>
+    </div>
+  </main>
+
+  <script src="/b2c/ui/app.js"></script>
+</body>
+</html>
