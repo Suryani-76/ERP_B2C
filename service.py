@@ -16,14 +16,23 @@ from db.models import (
     Subscription,
     User,
 )
+from domain.rules import (
+    calculate_checkout_totals,
+    calculate_line_totals,
+    compute_earliest_delivery_date,
+    is_schedule_due_on,
+    preview_subscription_calendar,
+)
 from shared.config import settings
 from shared.security import record_audit
 from shared.services import (
     allocate_fefo_batch,
     append_order_status,
+    apply_wallet_transaction,
     generate_delivery_otp,
     generate_order_number,
     get_variant_or_404,
+    record_outbox_event,
     validate_serviceability,
 )
 
@@ -63,10 +72,9 @@ def checkout_b2c_cart(
         variant, product = get_variant_or_404(db, item.variant_id)
         batch = allocate_fefo_batch(db, variant.id, item.quantity)
         unit_price = variant.b2c_price
-        line_sub = round(unit_price * item.quantity, 2)
-        line_tax = round(line_sub * product.tax_rate, 2)
-        subtotal += line_sub
-        tax_total += line_tax
+        calc = calculate_line_totals(unit_price, item.quantity, product.tax_rate)
+        subtotal += calc.subtotal
+        tax_total += calc.tax_amount
         lines_data.append(
             {
                 "variant_id": variant.id,
@@ -74,8 +82,8 @@ def checkout_b2c_cart(
                 "product_name": f"{product.name} ({variant.pack_size})",
                 "quantity": item.quantity,
                 "unit_price": unit_price,
-                "tax_amount": line_tax,
-                "line_total": round(line_sub + line_tax, 2),
+                "tax_amount": calc.tax_amount,
+                "line_total": calc.line_total,
                 "allocated_batch_id": batch.id,
             }
         )
@@ -86,29 +94,43 @@ def checkout_b2c_cart(
             detail=f"Minimum B2C order amount is {settings.MIN_B2C_ORDER_AMOUNT}",
         )
 
-    discount = round(subtotal * 0.10, 2) if coupon_code and coupon_code.upper() == "FRESH10" else 0.0
-    delivery_fee = 0.0 if subtotal >= zone.free_delivery_threshold else zone.delivery_fee
-    total_amount = round(subtotal - discount + delivery_fee + tax_total, 2)
+    summary = calculate_checkout_totals(
+        subtotal=subtotal,
+        tax_total=tax_total,
+        delivery_fee=zone.delivery_fee,
+        free_delivery_threshold=zone.free_delivery_threshold,
+        coupon_code=coupon_code,
+        channel="b2c",
+    )
+    discount = summary.discount_amount
+    delivery_fee = summary.delivery_fee
+    total_amount = summary.total_amount
 
+    order_number = generate_order_number("b2c")
     payment_status = "paid" if payment_method in ("online", "wallet") else "pending"
     if payment_method == "wallet":
-        profile = db.query(CustomerProfile).filter(CustomerProfile.user_id == user.id).first()
-        if not profile or profile.wallet_balance < total_amount:
-            raise HTTPException(status_code=400, detail="Insufficient wallet balance")
-        profile.wallet_balance = round(profile.wallet_balance - total_amount, 2)
+        apply_wallet_transaction(
+            db,
+            user_id=user.id,
+            tx_type="debit",
+            amount=total_amount,
+            reference=f"Order {order_number}",
+            idempotency_key=f"order-debit:{order_number}",
+        )
 
+    earliest_date, _ = compute_earliest_delivery_date(cutoff_hour_ist=settings.SUBSCRIPTION_CUTOFF_HOUR)
     order = Order(
-        order_number=generate_order_number("b2c"),
+        order_number=order_number,
         channel="b2c",
         user_id=user.id,
         address_snapshot=f"{address.line1}, {address.city} - {address.pin_code}",
         pin_code=address.pin_code,
         delivery_slot=delivery_slot,
-        requested_delivery_date=date.today() + timedelta(days=1),
-        subtotal=round(subtotal, 2),
+        requested_delivery_date=earliest_date,
+        subtotal=summary.subtotal,
         discount_amount=discount,
         delivery_fee=delivery_fee,
-        tax_amount=round(tax_total, 2),
+        tax_amount=summary.tax_amount,
         total_amount=total_amount,
         payment_method=payment_method,
         payment_status=payment_status,
@@ -146,6 +168,13 @@ def checkout_b2c_cart(
     )
 
     db.query(CartItem).filter(CartItem.cart_id == cart.id).delete()
+    record_outbox_event(
+        db,
+        "b2c.order.placed",
+        "Order",
+        order.id,
+        {"order_number": order.order_number, "user_id": user.id, "total_amount": total_amount},
+    )
     record_audit(db, user.id, "B2C_ORDER_CREATED", "Order", order.id, f"Total={total_amount}")
     db.commit()
     db.refresh(order)
@@ -155,26 +184,56 @@ def checkout_b2c_cart(
 def is_subscription_due_on(sub: Subscription, target_date: date) -> bool:
     if sub.status != "active":
         return False
-    if target_date < sub.start_date or (sub.end_date and target_date > sub.end_date):
-        return False
-    if sub.paused_from and sub.paused_to and sub.paused_from <= target_date <= sub.paused_to:
-        return False
-    skipped = {d.strip() for d in (sub.skipped_dates or "").split(",") if d.strip()}
-    if target_date.isoformat() in skipped:
-        return False
+    skipped = [d.strip() for d in (sub.skipped_dates or "").split(",") if d.strip()]
+    return is_schedule_due_on(
+        start_date=sub.start_date,
+        end_date=sub.end_date,
+        frequency=sub.frequency,
+        selected_days=sub.selected_days,
+        paused_from=sub.paused_from,
+        paused_to=sub.paused_to,
+        skipped_dates=skipped,
+        target_date=target_date,
+    )
 
-    delta_days = (target_date - sub.start_date).days
-    if sub.frequency == "daily":
-        return True
-    if sub.frequency == "alternate_day":
-        return delta_days % 2 == 0
-    if sub.frequency == "fortnightly":
-        return delta_days % 14 == 0
-    if sub.frequency == "selected_days":
-        day_abbr = target_date.strftime("%a")
-        allowed = {d.strip()[:3].lower() for d in (sub.selected_days or "").split(",") if d.strip()}
-        return day_abbr.lower() in allowed
-    return False
+
+def build_subscription_preview(db: Session, payload) -> dict:
+    """Compute a 30-day calendar preview and monthly cost estimate using pure domain rules."""
+    daily_total = 0.0
+    items_summary = []
+    for item in payload.items:
+        variant, product = get_variant_or_404(db, item.variant_id)
+        if not variant.is_subscribable:
+            raise HTTPException(status_code=400, detail=f"SKU {variant.sku} is not eligible for subscriptions")
+        calc = calculate_line_totals(variant.b2c_price, item.quantity, product.tax_rate)
+        daily_total += calc.line_total
+        items_summary.append(
+            {
+                "variant_id": variant.id,
+                "sku": variant.sku,
+                "product_name": f"{product.name} ({variant.pack_size})",
+                "quantity": item.quantity,
+                "line_total": calc.line_total,
+            }
+        )
+
+    earliest_date, before_cutoff = compute_earliest_delivery_date(
+        cutoff_hour_ist=settings.SUBSCRIPTION_CUTOFF_HOUR
+    )
+    effective_start = max(payload.start_date, earliest_date)
+    preview = preview_subscription_calendar(
+        start_date=effective_start,
+        end_date=payload.end_date,
+        frequency=payload.frequency,
+        selected_days=payload.selected_days,
+        daily_order_total=daily_total,
+        horizon_days=payload.horizon_days,
+    )
+    preview["effective_start_date"] = effective_start.isoformat()
+    preview["earliest_delivery_date"] = earliest_date.isoformat()
+    preview["before_cutoff_ist"] = before_cutoff
+    preview["items"] = items_summary
+    return preview
 
 
 def run_subscription_scheduler(db: Session, target_date: date, user_id: int | None = None) -> list[Order]:

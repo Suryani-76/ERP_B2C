@@ -2,35 +2,68 @@
 
 Repository: `https://github.com/Suryani-76/ERP_B2C`
 
-This module implements the **B2C Household Customer** persona for ordering fresh milk and dairy products, managing recurring subscriptions, checking delivery serviceability, and tracking orders.
+The **B2C Household Customer** module of the **PureDairy Platform (v2.0)** for one-time dairy orders, prepaid wallet management, recurring fresh milk subscriptions, live SSE order tracking, and quality claims. Designed with strict B2C/B2B isolation (`b2c/` imports only from `domain/`, `shared/`, and `db/` — never `b2b/`).
 
-## Folder Contents
+---
 
-| File | Purpose |
-| :--- | :--- |
-| `schemas.py` | Pydantic request/response models for OTP auth, addresses, cart items, checkout, subscriptions, and return claims. |
-| `service.py` | Core B2C business logic: cart management, server-side checkout validation, wallet deduction, FEFO batch reservation, and the **Fresh Milk Subscription Engine**. |
-| `router.py` | FastAPI router mounted at `/api/b2c/*` enforcing `b2c` RBAC role checks. |
-| `ui/index.html` | Tailwind CSS web portal for B2C customers. |
-| `ui/app.js` | Frontend controller calling `/api/b2c/*` endpoints via `shared/api.js`. |
+## Architecture & Module Layout
 
-## Key Capabilities & Code Flow
+```text
+b2c/
+├── schemas.py       # Pydantic v2 models (OTP Auth, Addresses, Cart, Checkout, Wallet, Subscriptions, Claims)
+├── service.py       # Core B2C logic (Cart, Checkout, Append-only Wallet, Subscription Preview & Scheduler, Outbox)
+├── router.py        # FastAPI router mounted at /api/b2c/* with RBAC (require_role("b2c")) & Idempotency-Key
+└── ui/
+    ├── index.html   # Tailwind CSS B2C Customer Storefront & Subscription Portal
+    └── app.js       # Edge catalog search, hot-path validation, wallet ledger, 30-day preview & SSE tracking
+```
 
-1. **OTP Authentication (`/auth/request-otp`, `/auth/verify-otp`)**
-   - Creates or fetches a `User` with `role="b2c"` and a linked `CustomerProfile` (with demo wallet balance).
-   - Issues an HMAC-signed bearer token (`shared/security.py`).
-2. **Location & Serviceability (`/serviceability/{pin_code}`, `/addresses`)**
-   - Calls `validate_serviceability()` so customers cannot add addresses or check out in non-serviceable PIN codes.
-   - Returns available cold-chain delivery slots and free-delivery thresholds.
-3. **Catalog, Cart & One-Time Checkout (`/catalog`, `/cart/items`, `/checkout`)**
-   - `checkout_b2c_cart()` enforces minimum order amount (`MIN_B2C_ORDER_AMOUNT`), reserves stock via `allocate_fefo_batch()` (First-Expired, First-Out), applies coupon `FRESH10` (10% off), calculates tax & delivery fee, records `Payment` + `Invoice`, and generates a 4-digit `delivery_otp`.
-4. **Fresh Milk Subscription Engine (`/subscriptions`, `/subscriptions/{id}/schedule`, `/subscriptions/generate-due`)**
-   - Supports `daily`, `alternate_day`, `selected_days`, and `fortnightly` schedules.
-   - Supports vacation pauses (`paused_from` / `paused_to`), single-day skips (`skipped_dates`), and resume.
-   - `run_subscription_scheduler()` generates orders for due dates without duplicating existing orders for the same date.
-5. **Claims (`/claims`)**
-   - Allows customers to report `leakage`, `damage`, `wrong_item`, `shortage`, or `expiry` issues.
+---
 
-## Demo Credentials
-- **Mobile:** `9000000001` | **OTP:** `1234`
-- **UI URL:** `/b2c/ui/index.html`
+## Key Capabilities (v2.0)
+
+1. **OTP Authentication (`/api/b2c/auth/request-otp`, `/verify-otp`)**
+   - Auto-provisions `User (role="b2c")` + `CustomerProfile` and issues HMAC-signed bearer tokens (`shared/security.py`).
+2. **Edge Serviceability & Searchable Catalog (`/edge/public/serviceability/{pin}`, `/edge/public/catalog`)**
+   - High-throughput Edge endpoints return delivery zone, cold-chain hub, slots, **IST cut-off earliest delivery date**, and live FEFO QC-passed stock counts.
+3. **Append-Only Prepaid Wallet Ledger (`/api/b2c/wallet`, `/api/b2c/wallet/topup`)**
+   - Every balance change (`topup`, `debit`, `refund`) is recorded as an immutable `WalletTransaction` with unique `idempotency_key` (also supports verified Razorpay webhooks via `/edge/webhooks/razorpay`).
+4. **Hot-Path Validation & Idempotent Checkout (`/edge/checkout/validate`, `/api/b2c/checkout`)**
+   - Validates `serviceability → price → FEFO stock → tax → wallet/payment` on the Edge before committing.
+   - Checkout accepts `Idempotency-Key`, applies `FRESH10` (10% off), enforces `MIN_B2C_ORDER_AMOUNT`, reserves FEFO batches, debits wallet via ledger, generates `Invoice` + `Payment` + 4-digit `delivery_otp`, and writes a transactional `OutboxEvent`.
+5. **Fresh Milk Subscriptions & 30-Day Calendar Preview (`/api/b2c/subscriptions/preview`, `/subscriptions`)**
+   - Uses framework-free `domain/rules.py` to compute IST cut-off (`22:00 IST`), preview upcoming delivery dates and estimated 30-day cost, and schedule `daily`, `alternate_day`, `selected_days`, or `fortnightly` deliveries with pause/skip/resume.
+6. **Live Order Tracking via SSE (`/edge/orders/{order_id}/stream`) & Claims (`/api/b2c/claims`)**
+   - Streams live order status and append-only `OrderStatusHistory` events over Server-Sent Events (`text/event-stream`), plus damage/leakage/expiry claim submission.
+
+---
+
+## API Endpoints Summary
+
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `POST` | `/api/b2c/auth/request-otp` / `verify-otp` | OTP login & auto-registration |
+| `GET` | `/api/b2c/serviceability/{pin_code}` | PIN serviceability & delivery slots |
+| `GET` | `/api/b2c/catalog` | Active B2C dairy catalog |
+| `GET` / `POST` | `/api/b2c/addresses` | Saved delivery addresses (PIN-validated) |
+| `GET` / `POST` | `/api/b2c/cart` / `/cart/items` | Persistent shopping cart |
+| `POST` | `/api/b2c/checkout` | Idempotent checkout (`Idempotency-Key`, FEFO, wallet/online/COD) |
+| `GET` / `POST` | `/api/b2c/wallet` / `/wallet/topup` | Append-only wallet ledger & idempotent top-up |
+| `POST` | `/api/b2c/subscriptions/preview` | 30-day calendar preview & monthly cost estimate (IST cut-off) |
+| `GET` / `POST` | `/api/b2c/subscriptions` | Create & list active milk subscriptions |
+| `PATCH` | `/api/b2c/subscriptions/{id}/schedule` | Pause, skip date, or resume (returns IST `applies_from`) |
+| `POST` | `/api/b2c/subscriptions/generate-due` | Generate due subscription orders (idempotent per date) |
+| `GET` | `/api/b2c/orders` | Order history with delivery OTP |
+| `POST` | `/api/b2c/claims` | Submit quality/damage/leakage/expiry return claim |
+
+---
+
+## Running Locally (via Core Repo)
+
+```powershell
+docker compose up --build -d
+```
+
+- **B2C Customer App UI:** `http://localhost:8001/b2c/ui/index.html`
+- **Swagger / OpenAPI Docs:** `http://localhost:8001/docs`
+- **Demo Credentials:** Mobile `9000000001` | OTP `1234` (**Ananya Sharma**)

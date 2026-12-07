@@ -1,7 +1,8 @@
 """FastAPI Router for B2C Customer App Persona (/api/b2c)."""
 
 from datetime import date, datetime, timedelta, timezone
-from fastapi import APIRouter, Depends, HTTPException
+from typing import Optional
+from fastapi import APIRouter, Depends, Header, HTTPException
 from sqlalchemy.orm import Session
 
 from b2c.schemas import (
@@ -13,8 +14,15 @@ from b2c.schemas import (
     ReturnClaimCreate,
     SubscriptionCreate,
     SubscriptionPauseSkip,
+    SubscriptionPreviewRequest,
+    WalletTopupRequest,
 )
-from b2c.service import checkout_b2c_cart, get_or_create_cart, run_subscription_scheduler
+from b2c.service import (
+    build_subscription_preview,
+    checkout_b2c_cart,
+    get_or_create_cart,
+    run_subscription_scheduler,
+)
 from db.database import get_db
 from db.models import (
     Address,
@@ -26,10 +34,19 @@ from db.models import (
     Subscription,
     SubscriptionItem,
     User,
+    WalletTransaction,
 )
+from domain.rules import compute_earliest_delivery_date
 from shared.config import settings
 from shared.security import create_access_token, generate_otp, record_audit, require_role
-from shared.services import get_variant_or_404, validate_serviceability
+from shared.services import (
+    apply_wallet_transaction,
+    get_idempotent_response,
+    get_variant_or_404,
+    record_outbox_event,
+    save_idempotent_response,
+    validate_serviceability,
+)
 
 router = APIRouter(prefix="/api/b2c", tags=["B2C Customer App"])
 
@@ -179,8 +196,16 @@ def update_cart_item(
 
 @router.post("/checkout")
 def b2c_checkout(
-    payload: B2CCheckoutRequest, user: User = Depends(require_role("b2c")), db: Session = Depends(get_db)
+    payload: B2CCheckoutRequest,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    user: User = Depends(require_role("b2c")),
+    db: Session = Depends(get_db),
 ):
+    scope = f"b2c_checkout:{user.id}"
+    cached = get_idempotent_response(db, idempotency_key, scope)
+    if cached:
+        return cached
+
     order = checkout_b2c_cart(
         db=db,
         user=user,
@@ -189,7 +214,7 @@ def b2c_checkout(
         payment_method=payload.payment_method,
         coupon_code=payload.coupon_code,
     )
-    return {
+    resp = {
         "order_id": order.id,
         "order_number": order.order_number,
         "status": order.status,
@@ -197,6 +222,79 @@ def b2c_checkout(
         "delivery_otp": order.delivery_otp,
         "payment_status": order.payment_status,
     }
+    if idempotency_key:
+        save_idempotent_response(db, idempotency_key, scope, resp)
+        db.commit()
+    return resp
+
+
+@router.get("/wallet")
+def get_wallet_ledger(user: User = Depends(require_role("b2c")), db: Session = Depends(get_db)):
+    profile = db.query(CustomerProfile).filter(CustomerProfile.user_id == user.id).first()
+    balance = profile.wallet_balance if profile else 0.0
+    txs = (
+        db.query(WalletTransaction)
+        .filter(WalletTransaction.user_id == user.id)
+        .order_by(WalletTransaction.id.desc())
+        .limit(30)
+        .all()
+    )
+    return {
+        "wallet_balance": round(balance, 2),
+        "transactions": [
+            {
+                "id": t.id,
+                "tx_type": t.tx_type,
+                "amount": t.amount,
+                "balance_after": t.balance_after,
+                "reference": t.reference,
+                "created_at": t.created_at.isoformat(),
+            }
+            for t in txs
+        ],
+    }
+
+
+@router.post("/wallet/topup")
+def topup_wallet(
+    payload: WalletTopupRequest,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    user: User = Depends(require_role("b2c")),
+    db: Session = Depends(get_db),
+):
+    key = idempotency_key or f"topup-{user.id}-{int(datetime.now(timezone.utc).timestamp() * 1000)}"
+    tx = apply_wallet_transaction(
+        db,
+        user_id=user.id,
+        tx_type="topup",
+        amount=payload.amount,
+        reference=payload.reference or f"Wallet Top-up ({payload.payment_method.upper()})",
+        idempotency_key=f"wallet-topup:{key}",
+    )
+    record_outbox_event(
+        db,
+        "wallet.topup",
+        "WalletTransaction",
+        tx.id,
+        {"user_id": user.id, "amount": tx.amount, "balance_after": tx.balance_after},
+    )
+    record_audit(db, user.id, "WALLET_TOPUP", "WalletTransaction", tx.id, f"Amount={tx.amount}")
+    db.commit()
+    return {
+        "transaction_id": tx.id,
+        "amount": tx.amount,
+        "wallet_balance": tx.balance_after,
+        "reference": tx.reference,
+    }
+
+
+@router.post("/subscriptions/preview")
+def preview_b2c_subscription(
+    payload: SubscriptionPreviewRequest,
+    user: User = Depends(require_role("b2c")),
+    db: Session = Depends(get_db),
+):
+    return build_subscription_preview(db, payload)
 
 
 @router.get("/orders")
@@ -297,8 +395,17 @@ def update_subscription_schedule(
         existing.add(payload.skip_date.isoformat())
         sub.skipped_dates = ",".join(sorted(existing))
 
+    earliest_date, before_cutoff = compute_earliest_delivery_date(
+        cutoff_hour_ist=settings.SUBSCRIPTION_CUTOFF_HOUR
+    )
     db.commit()
-    return {"subscription_id": sub.id, "status": sub.status, "skipped_dates": sub.skipped_dates}
+    return {
+        "subscription_id": sub.id,
+        "status": sub.status,
+        "skipped_dates": sub.skipped_dates,
+        "applies_from": earliest_date.isoformat(),
+        "before_cutoff_ist": before_cutoff,
+    }
 
 
 @router.post("/subscriptions/generate-due")

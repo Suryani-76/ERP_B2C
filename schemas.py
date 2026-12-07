@@ -67,3 +67,18 @@ class ReturnClaimCreate(BaseModel):
     claim_type: str = Field(..., pattern="^(leakage|damage|wrong_item|shortage|expiry)$")
     description: str
     evidence_url: Optional[str] = None
+
+
+class WalletTopupRequest(BaseModel):
+    amount: float = Field(..., gt=0, le=50000)
+    payment_method: str = "upi"
+    reference: Optional[str] = None
+
+
+class SubscriptionPreviewRequest(BaseModel):
+    frequency: str = Field(..., pattern="^(daily|alternate_day|selected_days|fortnightly)$")
+    selected_days: Optional[str] = None
+    start_date: date
+    end_date: Optional[date] = None
+    horizon_days: int = Field(default=30, ge=7, le=90)
+    items: list[SubscriptionItemInput]
