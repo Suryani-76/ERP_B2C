@@ -10,9 +10,11 @@ The **B2C Household Customer** module of the **PureDairy Platform (v2.0)** for o
 
 ```text
 b2c/
-├── schemas.py       # Pydantic v2 models (OTP Auth, Addresses, Cart, Checkout, Wallet, Subscriptions, Claims)
+├── schemas.py       # Core Pydantic v2 models (OTP, Addresses, Cart, Checkout, Wallet, Subscriptions, Claims)
 ├── service.py       # Core B2C logic (Cart, Checkout, Append-only Wallet, Subscription Preview & Scheduler, Outbox)
-├── router.py        # FastAPI router mounted at /api/b2c/* with RBAC (require_role("b2c")) & Idempotency-Key
+├── router.py        # Core FastAPI router mounted at /api/b2c/* with RBAC & Idempotency-Key
+├── flow_schemas.py  # Extended FigJam B2C Customer Portal flow schemas
+├── flow_router.py   # Complete FigJam B2C flow routes (/api/b2c/* + /api/v1/* subscription/payment aliases, reverse pickup, cancel & refund)
 └── ui/
     ├── index.html   # Tailwind CSS B2C Customer Storefront & Subscription Portal
     └── app.js       # Edge catalog search, hot-path validation, wallet ledger, 30-day preview & SSE tracking
